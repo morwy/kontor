@@ -242,6 +242,16 @@ class Bureau:
 
         return total_size
 
+    @staticmethod
+    def __format_size(size_bytes: int) -> str:
+        size = float(size_bytes)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if size < 1024 or unit == "TB":
+                return f"{size:.2f} {unit} ({size_bytes} bytes)"
+            size /= 1024
+
+        return f"{size_bytes} bytes"
+
     def __cleanup_temp_directory(self):
         """
         Periodically removes orphaned temporary folders that were left behind by
@@ -307,9 +317,9 @@ class Bureau:
                     removed_folders.append(folder_path)
                     freed_bytes += folder_size_bytes
                     self.__logger.debug(
-                        "Removed orphaned temporary folder %s, freed %d bytes.",
+                        "Removed orphaned temporary folder %s, freed %s.",
                         folder_path,
-                        folder_size_bytes,
+                        self.__format_size(folder_size_bytes),
                     )
                 except Exception as exception:  # pylint: disable=broad-except
                     self.__logger.warning(
@@ -319,10 +329,9 @@ class Bureau:
                     )
 
         self.__logger.info(
-            "Temporary directory cleanup finished. Removed %d folder(s), freed %d bytes. Removed folders: %s.",
+            "Temporary directory cleanup finished. Removed %d folder(s), freed %s.",
             len(removed_folders),
-            freed_bytes,
-            removed_folders if removed_folders else "none",
+            self.__format_size(freed_bytes),
         )
 
     def __start_temp_cleanup_scheduler(self):
