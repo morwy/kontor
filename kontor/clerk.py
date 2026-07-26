@@ -46,6 +46,8 @@ class Clerk:
         address: tuple[str, int],
         is_user_auth_correct_callback,
         is_procedure_allowed_for_user_callback,
+        register_temp_folder_callback=None,
+        unregister_temp_folder_callback=None,
     ):
         self.__configuration = bureau_operation_protocol
         self.__temp_directory = temp_directory
@@ -61,6 +63,8 @@ class Clerk:
         self.__is_procedure_allowed_for_user_callback = (
             is_procedure_allowed_for_user_callback
         )
+        self.__register_temp_folder_callback = register_temp_folder_callback
+        self.__unregister_temp_folder_callback = unregister_temp_folder_callback
 
         if isinstance(self.__applicant, ssl.SSLSocket):
             self.__logger.debug(
@@ -258,6 +262,10 @@ class Clerk:
                     pathlib.Path(user_temp_folder_path).mkdir(
                         parents=True, exist_ok=True
                     )
+
+                    if self.__register_temp_folder_callback is not None:
+                        self.__register_temp_folder_callback(user_temp_folder_path)
+
                     self.__logger.debug(
                         "%s: Created temporary folder %s.",
                         self.__address,
@@ -587,3 +595,9 @@ class Clerk:
                         self.__address,
                         user_temp_folder_path,
                     )
+
+            if (
+                user_temp_folder_path
+                and self.__unregister_temp_folder_callback is not None
+            ):
+                self.__unregister_temp_folder_callback(user_temp_folder_path)
