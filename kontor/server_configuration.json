@@ -7,6 +7,8 @@
     "max_parallel_connections": 100,
     "max_consequent_client_procedures": 1,
     "max_grace_shutdown_timeout_seconds": 300,
+    "temp_cleanup_enabled": true,
+    "temp_cleanup_cron": "0 * * * *",
     "forced_ssl_usage": false,
     "certificate_path": "",
     "certificate_key_path": "",
