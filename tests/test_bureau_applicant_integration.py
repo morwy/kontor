@@ -1,3 +1,5 @@
+import datetime
+import json
 import os
 import pathlib
 import platform
@@ -122,3 +124,60 @@ def test_send_and_process_multiple_files(tmp_path):
 
         assert len(test_processed_file_contents) == 1
         assert test_processed_file_contents[0].rstrip("\n") == test_modified_contents
+
+
+def test_periodic_temp_cleanup_removes_only_stale_inactive_folders(tmp_path):
+    #
+    # Pre-write a configuration so that folders older than 24 hours are removed
+    # by the periodic cleanup.
+    #
+    configuration = {
+        "temp_cleanup_enabled": True,
+        "temp_cleanup_cron": "0 * * * *",
+        "max_storage_period_hours": 24,
+    }
+    configuration_path = os.path.join(tmp_path, "server_configuration.json")
+    with open(configuration_path, "w", encoding="utf-8") as configuration_file:
+        json.dump(configuration, configuration_file)
+
+    bureau = Bureau(tmp_path)
+
+    temp_directory = os.path.join(tmp_path, "temp")
+
+    now = datetime.datetime.now()
+    stale_timestamp = (now - datetime.timedelta(hours=48)).strftime("%Y%m%d_%H%M%S")
+    recent_timestamp = now.strftime("%Y%m%d_%H%M%S")
+
+    #
+    # Stale, inactive folder - should be removed.
+    #
+    stale_folder = os.path.join(temp_directory, f"{stale_timestamp}_test_user_1000")
+    pathlib.Path(stale_folder).mkdir(parents=True, exist_ok=True)
+    with open(os.path.join(stale_folder, "leftover"), "w", encoding="utf-8") as file:
+        file.write("orphaned data")
+
+    #
+    # Recent, inactive folder - should be kept (not old enough).
+    #
+    recent_folder = os.path.join(temp_directory, f"{recent_timestamp}_test_user_1001")
+    pathlib.Path(recent_folder).mkdir(parents=True, exist_ok=True)
+
+    #
+    # Stale but actively used folder - should be kept (currently in use).
+    #
+    active_folder = os.path.join(temp_directory, f"{stale_timestamp}_test_user_1002")
+    pathlib.Path(active_folder).mkdir(parents=True, exist_ok=True)
+    bureau._Bureau__register_temp_folder(active_folder)  # type: ignore[attr-defined]
+
+    #
+    # Folder with an unparseable name - should be kept (no valid timestamp).
+    #
+    unparseable_folder = os.path.join(temp_directory, "not_a_timestamp_folder")
+    pathlib.Path(unparseable_folder).mkdir(parents=True, exist_ok=True)
+
+    bureau._Bureau__cleanup_temp_directory()  # type: ignore[attr-defined]
+
+    assert not os.path.exists(stale_folder)
+    assert os.path.exists(recent_folder)
+    assert os.path.exists(active_folder)
+    assert os.path.exists(unparseable_folder)
