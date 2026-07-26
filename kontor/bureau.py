@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import hashlib
 import json
 import logging
 import os
 import pathlib
+import shutil
 import socket
 import ssl
 import threading
@@ -15,6 +17,8 @@ import time
 from importlib.metadata import version
 from logging.handlers import TimedRotatingFileHandler
 
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
 from dacite import Config, from_dict
 
 from kontor.clerk import Clerk
@@ -38,6 +42,10 @@ class Bureau:
         self.__server_thread: threading.Thread | None = None
         self.__client_threads: list[threading.Thread] = []
         self.__clerks: list[Clerk] = []
+
+        self.__scheduler: BackgroundScheduler | None = None
+        self.__temp_directory_lock = threading.Lock()
+        self.__active_temp_folders: set[str] = set()
 
         self.__working_directory = str(working_folder_path)
         pathlib.Path(self.__working_directory).mkdir(parents=True, exist_ok=True)
@@ -207,6 +215,151 @@ class Bureau:
 
         return False
 
+    def __register_temp_folder(self, folder_path: str):
+        """
+        Registers a temporary folder as actively in use so that it is not removed
+        by the periodic cleanup while a clerk is still serving an applicant.
+        """
+        with self.__temp_directory_lock:
+            self.__active_temp_folders.add(folder_path)
+
+    def __unregister_temp_folder(self, folder_path: str):
+        """
+        Unregisters a temporary folder once a clerk has finished serving an applicant,
+        making it eligible for the periodic cleanup.
+        """
+        with self.__temp_directory_lock:
+            self.__active_temp_folders.discard(folder_path)
+
+    @staticmethod
+    def __get_directory_size_bytes(directory_path: str) -> int:
+        total_size = 0
+        for dirpath, _, filenames in os.walk(directory_path):
+            for filename in filenames:
+                file_path = os.path.join(dirpath, filename)
+                if not os.path.islink(file_path):
+                    total_size += os.path.getsize(file_path)
+
+        return total_size
+
+    def __cleanup_temp_directory(self):
+        """
+        Periodically removes orphaned temporary folders that were left behind by
+        procedures which terminated abnormally. A folder is removed only if it is not
+        currently in use by a clerk and it is older than the maximum storage period.
+        The folder age is derived from the timestamp prefix of the folder name
+        (format %Y%m%d_%H%M%S). Access to the temporary directory is guarded by a
+        mutex to safely handle parallel access from serving clerks.
+        """
+        self.__logger.info("Starting temporary directory cleanup.")
+
+        removed_folders: list[str] = []
+        freed_bytes = 0
+
+        with self.__temp_directory_lock:
+            if not os.path.exists(self.__temp_directory):
+                self.__logger.info(
+                    "Temporary directory %s does not exist, nothing to clean up.",
+                    self.__temp_directory,
+                )
+                return
+
+            now = datetime.datetime.now()
+
+            for folder_name in os.listdir(self.__temp_directory):
+                folder_path = os.path.join(self.__temp_directory, folder_name)
+
+                if not os.path.isdir(folder_path):
+                    continue
+
+                if folder_path in self.__active_temp_folders:
+                    self.__logger.debug(
+                        "Skipping temporary folder %s, it is currently in use.",
+                        folder_path,
+                    )
+                    continue
+
+                timestamp_prefix = "_".join(folder_name.split("_")[:2])
+                try:
+                    folder_timestamp = datetime.datetime.strptime(
+                        timestamp_prefix, "%Y%m%d_%H%M%S"
+                    )
+                except ValueError:
+                    self.__logger.debug(
+                        "Skipping temporary folder %s, its name does not contain a valid timestamp.",
+                        folder_path,
+                    )
+                    continue
+
+                folder_age_hours = (now - folder_timestamp).total_seconds() / 3600
+                if folder_age_hours < self.__configuration.max_storage_period_hours:
+                    self.__logger.debug(
+                        "Skipping temporary folder %s, it is not old enough (%.2f of %d hours).",
+                        folder_path,
+                        folder_age_hours,
+                        self.__configuration.max_storage_period_hours,
+                    )
+                    continue
+
+                try:
+                    folder_size_bytes = self.__get_directory_size_bytes(folder_path)
+                    shutil.rmtree(folder_path)
+                    removed_folders.append(folder_path)
+                    freed_bytes += folder_size_bytes
+                    self.__logger.debug(
+                        "Removed orphaned temporary folder %s, freed %d bytes.",
+                        folder_path,
+                        folder_size_bytes,
+                    )
+                except Exception as exception:  # pylint: disable=broad-except
+                    self.__logger.warning(
+                        "Failed to remove temporary folder %s during cleanup (%s).",
+                        folder_path,
+                        str(exception),
+                    )
+
+        self.__logger.info(
+            "Temporary directory cleanup finished. Removed %d folder(s), freed %d bytes. Removed folders: %s.",
+            len(removed_folders),
+            freed_bytes,
+            removed_folders if removed_folders else "none",
+        )
+
+    def __start_temp_cleanup_scheduler(self):
+        """
+        Starts the background scheduler responsible for the periodic cleanup of
+        orphaned temporary folders. The schedule is defined by a cron expression
+        in the server configuration.
+        """
+        if not self.__configuration.temp_cleanup_enabled:
+            self.__logger.info(
+                "Periodic temporary directory cleanup is disabled in configuration."
+            )
+            return
+
+        try:
+            trigger = CronTrigger.from_crontab(self.__configuration.temp_cleanup_cron)
+        except ValueError as exception:
+            self.__logger.error(
+                "Failed to schedule temporary directory cleanup, invalid cron expression '%s' (%s).",
+                self.__configuration.temp_cleanup_cron,
+                str(exception),
+            )
+            return
+
+        self.__scheduler = BackgroundScheduler()
+        self.__scheduler.add_job(
+            self.__cleanup_temp_directory,
+            trigger=trigger,
+            id="temp_directory_cleanup",
+        )
+        self.__scheduler.start()
+
+        self.__logger.info(
+            "Scheduled periodic temporary directory cleanup with cron expression '%s'.",
+            self.__configuration.temp_cleanup_cron,
+        )
+
     def __service_applicant_in_new_cubicle(self, clerk: Clerk, address):
         clerk.provide_service()
 
@@ -315,6 +468,8 @@ class Bureau:
 
         self.__logger.info("Starting to listen for incoming connections.")
 
+        self.__start_temp_cleanup_scheduler()
+
         self.__is_server_started = True
         while not self.__is_bureau_shutting_down:
             try:
@@ -341,6 +496,8 @@ class Bureau:
                     address,
                     self.__is_user_auth_correct,
                     self.__is_procedure_allowed_for_user,
+                    self.__register_temp_folder,
+                    self.__unregister_temp_folder,
                 )
 
                 thread = threading.Thread(
@@ -376,6 +533,11 @@ class Bureau:
         self.__logger.info("Shutting down the bureau.")
 
         self.__is_bureau_shutting_down = True
+
+        if self.__scheduler is not None:
+            self.__logger.info("Stopping periodic temporary directory cleanup.")
+            self.__scheduler.shutdown(wait=False)
+            self.__scheduler = None
 
         for clerk in self.__clerks:
             clerk.notify_about_shutdown()
