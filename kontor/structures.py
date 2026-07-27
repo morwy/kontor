@@ -69,6 +69,9 @@ class BureauOperationProtocol:
         max_consequent_client_procedures: The maximum number of consequent procedures that a single client can execute before being disconnected by the bureau. A value of 0 means no limit.
         max_grace_shutdown_timeout_seconds: The maximum time in seconds that the bureau waits for ongoing procedures to complete during a graceful shutdown before forcefully terminating them.
 
+        temp_cleanup_enabled: A boolean flag indicating whether the bureau periodically cleans up orphaned temporary folders left behind by procedures that terminated abnormally. Enabled by default.
+        temp_cleanup_cron: A cron expression (standard five-field format, e.g. "0 * * * *" for hourly) defining the schedule on which the periodic temporary folder cleanup is executed. Only used when temp_cleanup_enabled is True. Folders older than max_storage_period_hours are removed during cleanup.
+
         forced_ssl_usage: A boolean flag indicating whether SSL/TLS encryption is enforced for all communications between the applicant and the bureau. If set to True, all connections must use SSL/TLS; if False, SSL/TLS is optional.
         certificate_path: The file path to the SSL/TLS certificate used by the bureau for encrypted communications. This should be provided if forced_ssl_usage is True or if SSL/TLS is desired.
         certificate_key_path: The file path to the private key corresponding to the SSL/TLS certificate used by the bureau. This should be provided if forced_ssl_usage is True or if SSL/TLS is desired.
@@ -84,6 +87,9 @@ class BureauOperationProtocol:
     max_parallel_connections: int = 100
     max_consequent_client_procedures: int = 1
     max_grace_shutdown_timeout_seconds: int = 30
+
+    temp_cleanup_enabled: bool = True
+    temp_cleanup_cron: str = "0 * * * *"
 
     forced_ssl_usage: bool = False
     certificate_path: str = ""
